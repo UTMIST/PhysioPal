@@ -18,6 +18,12 @@ EMA_TIME_CONSTANT_MS = 100.0
 PAIRED_REP_WINDOW_MS = 1000
 VISIBILITY_THRESHOLD = 0.5
 MIN_VECTOR_LENGTH_PX = 1e-6
+MIN_STRAIGHT_ELBOW_DEG = 160.0
+MAX_HEAD_TILT_DEG = 12.0
+MAX_SHRUG_DISTANCE_DROP = 0.20
+MAX_ELEVATION_DEG = 120.0
+MAX_TRUNK_LEAN_DEG = 10.0
+MAX_ARM_DIFFERENCE_DEG = 15.0
 
 # Person's real left/right, independent of the mirrored webcam overlay.
 ARM_LANDMARKS = {
@@ -77,6 +83,7 @@ class ShoulderAbduction(Exercise):
         self._arms = {side: _Arm() for side in ARM_LANDMARKS}
         self._last_rep_ms: int | None = None
         self._paired_sides: set[str] = set()
+        self._shrug_baseline: dict[str, float] | None = None
 
     def _state(self) -> str:
         return max((arm.state for arm in self._arms.values()), key=PHASE_PRIORITY.get)
@@ -101,6 +108,7 @@ class ShoulderAbduction(Exercise):
 
     def step(self, pose: Pose) -> ExerciseResult:
         debug = {}
+        elevations = {}
         for side, (shoulder, elbow, hip, _wrist, _ear) in ARM_LANDMARKS.items():
             if not pose.visible([shoulder, elbow, hip], threshold=VISIBILITY_THRESHOLD):
                 continue
@@ -110,9 +118,89 @@ class ShoulderAbduction(Exercise):
                                pose.px(elbow) - pose.px(shoulder))
             if elevation is None:
                 continue
+            elevations[side] = elevation
             arm = self._arms[side]
             if arm.advance(elevation, pose.timestamp_ms):
                 self._complete_rep(side, pose.timestamp_ms)
             debug[f"{side}_elevation_deg"] = elevation
             debug[f"{side}_ema_deg"] = arm.ema
-        return ExerciseResult(reps=self.reps, state=self._state(), debug=debug)
+        feedback = self._form_feedback(pose, elevations, debug)
+        return ExerciseResult(
+            reps=self.reps, state=self._state(), feedback=feedback, debug=debug
+        )
+
+    def _shrug_ratios(self, pose: Pose) -> dict[str, float]:
+        if not pose.visible([L.LEFT_SHOULDER, L.RIGHT_SHOULDER],
+                            threshold=VISIBILITY_THRESHOLD):
+            return {}
+        width = float(np.linalg.norm(pose.px(L.LEFT_SHOULDER) - pose.px(L.RIGHT_SHOULDER)))
+        if not np.isfinite(width) or width <= MIN_VECTOR_LENGTH_PX:
+            return {}
+        ratios = {}
+        for side, (shoulder, _elbow, _hip, _wrist, ear) in ARM_LANDMARKS.items():
+            if pose.visible([ear], threshold=VISIBILITY_THRESHOLD):
+                distance = float(np.linalg.norm(pose.px(shoulder) - pose.px(ear)))
+                if np.isfinite(distance):
+                    ratios[side] = distance / width
+        return ratios
+
+    def _form_feedback(self, pose: Pose, elevations: dict[str, float],
+                       debug: dict[str, float | None]) -> list[str]:
+        # Rebuild cues using this frame's raw geometry, never latched phase or
+        # smoothed angles: correcting form must clear the corresponding cue.
+        feedback = []
+        raised = {side for side, angle in elevations.items() if angle > DOWN_ANGLE_DEG}
+        for side in elevations:
+            shoulder, elbow, _hip, wrist, _ear = ARM_LANDMARKS[side]
+            if pose.visible([wrist], threshold=VISIBILITY_THRESHOLD):
+                elbow_angle = _angle(pose.px(shoulder) - pose.px(elbow),
+                                     pose.px(wrist) - pose.px(elbow))
+                if elbow_angle is not None:
+                    debug[f"{side}_elbow_deg"] = elbow_angle
+                    if side in raised and elbow_angle < MIN_STRAIGHT_ELBOW_DEG:
+                        feedback.append("Keep your elbow straight")
+
+        if pose.visible([L.LEFT_EAR, L.RIGHT_EAR, L.LEFT_SHOULDER, L.RIGHT_SHOULDER],
+                        threshold=VISIBILITY_THRESHOLD):
+            tilt = _angle(pose.px(L.RIGHT_EAR) - pose.px(L.LEFT_EAR),
+                          pose.px(L.RIGHT_SHOULDER) - pose.px(L.LEFT_SHOULDER))
+            if tilt is not None:
+                tilt = min(tilt, 180.0 - tilt)  # compare lines, not their direction
+                debug["head_tilt_deg"] = tilt
+                if tilt > MAX_HEAD_TILT_DEG:
+                    feedback.append("Keep your head level")
+
+        ratios = self._shrug_ratios(pose)
+        if (self._shrug_baseline is None and len(elevations) == len(self._arms)
+                and len(ratios) == len(self._arms)
+                and all(self._arms[side].state == "DOWN" and angle < DOWN_ANGLE_DEG
+                        for side, angle in elevations.items())
+                and all(ratio > 0 for ratio in ratios.values())):
+            self._shrug_baseline = ratios.copy()
+        for side, ratio in ratios.items():
+            debug[f"{side}_ear_ratio"] = ratio
+            if self._shrug_baseline is not None:
+                baseline = self._shrug_baseline[side]
+                debug[f"{side}_shrug_baseline"] = baseline
+                if side in raised and ratio < baseline * (1.0 - MAX_SHRUG_DISTANCE_DROP):
+                    feedback.append("Relax your shoulders, don't shrug")
+
+        if any(angle > MAX_ELEVATION_DEG for angle in elevations.values()):
+            feedback.append("Stop at shoulder height")
+
+        if pose.visible([L.LEFT_SHOULDER, L.RIGHT_SHOULDER, L.LEFT_HIP, L.RIGHT_HIP],
+                        threshold=VISIBILITY_THRESHOLD):
+            shoulder_midpoint = (pose.px(L.LEFT_SHOULDER) + pose.px(L.RIGHT_SHOULDER)) / 2
+            hip_midpoint = (pose.px(L.LEFT_HIP) + pose.px(L.RIGHT_HIP)) / 2
+            lean = _angle(shoulder_midpoint - hip_midpoint, np.array([0.0, -1.0]))
+            if lean is not None:
+                debug["trunk_lean_deg"] = lean
+                if raised and lean > MAX_TRUNK_LEAN_DEG:
+                    feedback.append("Keep your body upright")
+
+        if len(raised) == len(self._arms):
+            difference = abs(elevations["left"] - elevations["right"])
+            debug["arm_difference_deg"] = difference
+            if difference > MAX_ARM_DIFFERENCE_DEG:
+                feedback.append("Raise both arms evenly")
+        return list(dict.fromkeys(feedback))

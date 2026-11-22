@@ -1,5 +1,6 @@
 """Synthetic pixel-space movements, timed like real Pose input."""
 
+from dataclasses import replace
 from math import cos, radians, sin
 
 import pytest
@@ -142,3 +143,149 @@ def test_reset_clears_count_states_smoothing_and_pair_timer():
     # window: a stale timer would incorrectly suppress it.
     result = movement(exercise, [(0, a) for a in FULL_REP], start_ms=1650, interval_ms=100)[-1]
     assert result.reps == 1
+
+
+def rotate_points(points, degrees):
+    c, s = cos(radians(degrees)), sin(radians(degrees))
+    return {lm: (500 + c * (x - 500) - s * (y - 550),
+                 550 + s * (x - 500) + c * (y - 550))
+            for lm, (x, y) in points.items()}
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_bent_elbow_feedback_clears_when_straightened(side):
+    exercise = ShoulderAbduction()
+    movement(exercise, [(a, a) for a in [0, 45, 90, 90]])
+    points = arm_points(90, 90, **{f"{side}_elbow": 120})
+    result = exercise.update(make_pose(points, timestamp_ms=1000))
+    assert result.state == "TOP"
+    assert result.feedback == ["Keep your elbow straight"]
+    assert result.debug[f"{side}_elbow_deg"] == pytest.approx(120)
+    corrected = exercise.update(make_pose(arm_points(90, 90), timestamp_ms=1033))
+    assert "Keep your elbow straight" not in corrected.feedback
+
+
+def test_two_bent_elbows_produce_one_cue_and_no_cue_when_down():
+    exercise = ShoulderAbduction()
+    bent = arm_points(90, 90, left_elbow=120, right_elbow=120)
+    assert exercise.update(make_pose(bent)).feedback == ["Keep your elbow straight"]
+    down = arm_points(left_elbow=120, right_elbow=120)
+    assert "Keep your elbow straight" not in exercise.update(
+        make_pose(down, timestamp_ms=33)
+    ).feedback
+
+
+def test_head_tilt_feedback_clears_and_is_relative_to_shoulders():
+    exercise = ShoulderAbduction()
+    points = arm_points(90)
+    points[L.RIGHT_EAR] = (600, 260)
+    result = exercise.update(make_pose(points))
+    assert "Keep your head level" in result.feedback
+    assert result.debug["head_tilt_deg"] > 12
+    # Rotating the whole body leaves ear and shoulder lines parallel.
+    corrected = rotate_points(arm_points(90), 15)
+    result = exercise.update(make_pose(corrected, timestamp_ms=33))
+    assert "Keep your head level" not in result.feedback
+    assert result.debug["left_elevation_deg"] == pytest.approx(90)
+
+
+def test_shrug_uses_down_baseline_and_clears_when_relaxed():
+    exercise = ShoulderAbduction()
+    exercise.update(make_pose(arm_points()))
+    shrugged = arm_points(90, 90)
+    for lm in [L.LEFT_SHOULDER, L.RIGHT_SHOULDER, L.LEFT_ELBOW, L.RIGHT_ELBOW,
+               L.LEFT_WRIST, L.RIGHT_WRIST]:
+        x, y = shrugged[lm]
+        shrugged[lm] = (x, y - 30)
+    result = exercise.update(make_pose(shrugged, timestamp_ms=250))
+    assert result.feedback == ["Relax your shoulders, don't shrug"]
+    corrected = exercise.update(make_pose(arm_points(90, 90), timestamp_ms=283))
+    assert "Relax your shoulders, don't shrug" not in corrected.feedback
+
+
+def test_shrug_ratio_is_invariant_to_camera_scale():
+    exercise = ShoulderAbduction()
+    exercise.update(make_pose(arm_points()))
+    points = {lm: (x * 0.7, y * 0.7) for lm, (x, y) in arm_points(90, 90).items()}
+    result = exercise.update(make_pose(points, timestamp_ms=250))
+    assert "Relax your shoulders, don't shrug" not in result.feedback
+
+
+def test_reset_discards_shrug_baseline_and_requires_down_calibration():
+    exercise = ShoulderAbduction()
+    exercise.update(make_pose(arm_points()))
+    exercise.reset()
+    raised = exercise.update(make_pose(arm_points(90), timestamp_ms=250))
+    assert "left_shrug_baseline" not in raised.debug
+    # A new person/camera position has a larger resting ear-to-shoulder gap.
+    down = arm_points()
+    down[L.LEFT_EAR], down[L.RIGHT_EAR] = (400, 100), (600, 100)
+    exercise.update(make_pose(down, timestamp_ms=500))
+    points = arm_points(90, 90)
+    points[L.LEFT_EAR], points[L.RIGHT_EAR] = down[L.LEFT_EAR], down[L.RIGHT_EAR]
+    for lm in [L.LEFT_SHOULDER, L.RIGHT_SHOULDER, L.LEFT_ELBOW, L.RIGHT_ELBOW,
+               L.LEFT_WRIST, L.RIGHT_WRIST]:
+        x, y = points[lm]
+        points[lm] = (x, y - 60)
+    result = exercise.update(make_pose(points, timestamp_ms=750))
+    assert "Relax your shoulders, don't shrug" in result.feedback
+
+
+def test_excessive_elevation_feedback_clears_before_ema_catches_up():
+    exercise = ShoulderAbduction()
+    exercise.update(make_pose(arm_points(140)))
+    result = exercise.update(make_pose(arm_points(140), timestamp_ms=250))
+    assert "Stop at shoulder height" in result.feedback
+    corrected = exercise.update(make_pose(arm_points(90), timestamp_ms=283))
+    assert corrected.debug["left_ema_deg"] > 120
+    assert "Stop at shoulder height" not in corrected.feedback
+
+
+def test_trunk_lean_feedback_clears_and_does_not_change_elevation():
+    exercise = ShoulderAbduction()
+    points = rotate_points(arm_points(90), 20)
+    result = exercise.update(make_pose(points))
+    assert "Keep your body upright" in result.feedback
+    assert result.debug["trunk_lean_deg"] == pytest.approx(20)
+    assert result.debug["left_elevation_deg"] == pytest.approx(90)
+    corrected = exercise.update(make_pose(arm_points(90), timestamp_ms=33))
+    assert "Keep your body upright" not in corrected.feedback
+    down = exercise.update(make_pose(rotate_points(arm_points(), 20), timestamp_ms=66))
+    assert "Keep your body upright" not in down.feedback
+
+
+def test_unequal_heights_only_checked_when_both_arms_raised():
+    exercise = ShoulderAbduction()
+    result = exercise.update(make_pose(arm_points(90, 60)))
+    assert "Raise both arms evenly" in result.feedback
+    assert result.debug["arm_difference_deg"] == pytest.approx(30)
+    corrected = exercise.update(make_pose(arm_points(90, 90), timestamp_ms=33))
+    assert "Raise both arms evenly" not in corrected.feedback
+    single = exercise.update(make_pose(arm_points(90), timestamp_ms=66))
+    assert "Raise both arms evenly" not in single.feedback
+
+
+@pytest.mark.parametrize("missing", [L.LEFT_WRIST, L.LEFT_EAR, L.LEFT_HIP])
+def test_missing_form_landmarks_do_not_emit_stale_feedback(missing):
+    exercise = ShoulderAbduction()
+    points = arm_points(140, left_elbow=120)
+    points[L.RIGHT_EAR] = (600, 260)
+    exercise.update(make_pose(points))
+    del points[missing]
+    result = exercise.update(make_pose(points, timestamp_ms=33))
+    if missing in (L.LEFT_WRIST, L.LEFT_HIP):
+        assert "Keep your elbow straight" not in result.feedback
+    if missing == L.LEFT_EAR:
+        assert "Keep your head level" not in result.feedback
+    if missing == L.LEFT_HIP:
+        assert "Stop at shoulder height" not in result.feedback
+
+
+def test_non_square_frame_uses_pixels_for_elevation_and_elbow_angles():
+    pose = make_pose(arm_points(60, left_elbow=120))
+    wide_pose = replace(pose, width=1600, height=900, landmarks=tuple(
+        replace(lm, x=lm.x * 1000 / 1600, y=lm.y * 1000 / 900) for lm in pose.landmarks
+    ))
+    result = ShoulderAbduction().update(wide_pose)
+    assert result.debug["left_elevation_deg"] == pytest.approx(60)
+    assert result.debug["left_elbow_deg"] == pytest.approx(120)
