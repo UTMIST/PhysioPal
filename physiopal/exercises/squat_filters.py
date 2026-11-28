@@ -24,6 +24,11 @@ class TimeEMA:
         self._value: np.ndarray | None = None
         self._t: int | None = None
 
+    @property
+    def value(self) -> np.ndarray | None:
+        """Current estimate, or None before the first update."""
+        return self._value
+
     def update(self, value, t_ms: int) -> np.ndarray:
         x = np.asarray(value, dtype=float)
         if self._value is None or self._t is None:

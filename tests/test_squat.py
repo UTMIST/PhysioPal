@@ -8,7 +8,15 @@ import numpy as np
 import pytest
 
 from physiopal.exercises import build_exercise
-from physiopal.exercises.squat import MSG_DEEPER, MSG_TURN, Squat, SquatConfig
+from physiopal.exercises.squat import (
+    MSG_DEEPER,
+    MSG_HEELS,
+    MSG_KNEES,
+    MSG_LEAN,
+    MSG_TURN,
+    Squat,
+    SquatConfig,
+)
 from physiopal.pose import L
 from tests.conftest import make_pose
 
@@ -18,11 +26,16 @@ ANKLE = np.array([500.0, 900.0])
 
 
 def squat_pose(knee_deg: float, trunk_deg: float = 10.0, t: int = 0, vis: float = 0.99,
-               sides: tuple[str, ...] = ("LEFT", "RIGHT")):
+               sides: tuple[str, ...] = ("LEFT", "RIGHT"), toe_dx: float = 110.0,
+               heel_lift_deg: float = 0.0, feet: bool = True):
     """A side-on person facing image-right whose knee angle is exactly ``knee_deg``.
 
     Left and right limbs are drawn 40 px apart (like ``standing_pose``), so the shoulders
     are close together and the view reads as lateral.
+
+    ``toe_dx``: toe distance in front of the ankle (small = knee ends up past the toes).
+    ``heel_lift_deg``: raises the heel so the foot pitches up by this much. ``feet=False``
+    leaves out heel and toe landmarks entirely.
     """
     lean = math.radians((170.0 - knee_deg) * 0.25)  # shins tilt forward as you go down
     knee = ANKLE + SHANK * np.array([math.sin(lean), -math.cos(lean)])
@@ -37,20 +50,32 @@ def squat_pose(knee_deg: float, trunk_deg: float = 10.0, t: int = 0, vis: float 
     tr = math.radians(trunk_deg)
     shoulder = hip + TORSO * np.array([math.sin(tr), -math.cos(tr)])
 
+    toe = np.array([ANKLE[0] + toe_dx, 925.0])
+    rise = (toe_dx + 30.0) * math.tan(math.radians(heel_lift_deg))
+    heel = np.array([ANKLE[0] - 30.0, 925.0 - rise])
+    body = [("SHOULDER", shoulder), ("HIP", hip), ("KNEE", knee), ("ANKLE", ANKLE)]
+    if feet:
+        body += [("HEEL", heel), ("FOOT_INDEX", toe)]
+
     pts = {}
     for side in sides:
         dx = -20.0 if side == "LEFT" else 20.0
-        for name, p in (("SHOULDER", shoulder), ("HIP", hip), ("KNEE", knee), ("ANKLE", ANKLE)):
+        for name, p in body:
             pts[L[f"{side}_{name}"]] = (p[0] + dx, p[1])
     return make_pose(pts, visibility=vis, timestamp_ms=t)
 
 
 def frames(keys, fps=30, **kw):
-    """Poses along a piecewise-linear knee-angle profile [(seconds, degrees), ...]."""
+    """Poses along a piecewise-linear knee-angle profile [(seconds, degrees), ...].
+
+    Any keyword value may be a function of time in seconds, e.g. ``trunk_deg=lambda s: ...``.
+    """
     times, angles = zip(*keys, strict=True)
     for i in range(int(times[-1] * fps) + 1):
         ts = round(i * 1000 / fps)
-        yield squat_pose(float(np.interp(ts / 1000, times, angles)), t=ts, **kw)
+        sec = ts / 1000
+        args = {k: v(sec) if callable(v) else v for k, v in kw.items()}
+        yield squat_pose(float(np.interp(sec, times, angles)), t=ts, **args)
 
 
 def run(ex, poses):
@@ -196,3 +221,91 @@ def test_reset_clears_everything():
     assert (ex.reps, ex.phase, ex.rep_log, ex.side) == (fresh.reps, fresh.phase, [], None)
     assert ex._filters == {} and ex._last_ts is None and ex._min == fresh._min
     assert run(ex, frames(CLEAN))[-1].reps == 1  # timestamps restart at 0 and it still works
+
+
+# ---------------------------------------------------------------- form feedback
+def between(a, b, on, off):
+    """Time-function: ``on`` while a <= seconds <= b, else ``off``."""
+    return lambda s: on if a <= s <= b else off
+
+
+def test_clean_squat_triggers_no_feedback():
+    for r in run(Squat(), frames(CLEAN)):
+        assert r.feedback == []
+
+
+def test_forward_lean_message_appears_then_clears():
+    results = run(Squat(), frames(CLEAN, trunk_deg=between(1.0, 2.2, 65, 10)))
+    assert results[-1].reps == 1  # form faults never block the count
+    assert MSG_LEAN not in results[10].feedback  # not before the lean starts (t~0.3 s)
+    assert any(MSG_LEAN in r.feedback for r in results)
+    assert MSG_LEAN not in results[-1].feedback  # cleared once upright again
+
+
+def test_knees_past_toes_message_appears_then_clears():
+    results = run(Squat(), frames(CLEAN, toe_dx=between(1.0, 2.2, 20, 110)))
+    assert any(MSG_KNEES in r.feedback for r in results)
+    assert MSG_KNEES not in results[-1].feedback
+
+
+def test_heel_lift_message_appears_then_clears():
+    results = run(Squat(), frames(CLEAN, heel_lift_deg=between(1.0, 2.4, 18, 0)))
+    assert any(MSG_HEELS in r.feedback for r in results)
+    assert MSG_HEELS not in results[-1].feedback
+
+
+def test_correct_form_clears_message_mid_rep():
+    # lean for 0.8 s at the bottom, then fixed while still squatting: message must drop
+    keys = [(0, 170), (0.5, 170), (1.5, 85), (4.0, 85), (5.0, 170), (5.6, 170)]
+    results = run(Squat(), frames(keys, trunk_deg=between(1.5, 2.3, 65, 10)))
+    shown = [i for i, r in enumerate(results) if MSG_LEAN in r.feedback]
+    assert shown
+    cleared_at = results[shown[-1] + 1]
+    assert cleared_at.state == "bottom" and MSG_LEAN not in cleared_at.feedback
+
+
+def test_brief_glitch_does_not_flash_a_message():
+    results = run(Squat(), frames(CLEAN, trunk_deg=between(1.5, 1.6, 80, 10)))  # ~3 frames
+    assert all(MSG_LEAN not in r.feedback for r in results)
+
+
+def test_form_checks_skipped_when_feet_or_shoulder_missing():
+    results = run(Squat(), frames(CLEAN, feet=False, toe_dx=20))
+    assert results[-1].reps == 1
+    assert all(MSG_KNEES not in r.feedback and MSG_HEELS not in r.feedback for r in results)
+
+
+def test_messages_follow_priority_order():
+    results = run(
+        Squat(),
+        frames(CLEAN, trunk_deg=between(1.0, 2.4, 65, 10), heel_lift_deg=between(1.0, 2.4, 18, 0)),
+    )
+    both = [r.feedback for r in results if MSG_LEAN in r.feedback and MSG_HEELS in r.feedback]
+    assert both and all(f.index(MSG_LEAN) < f.index(MSG_HEELS) for f in both)
+
+
+def test_reset_clears_active_messages_and_foot_baseline():
+    ex = Squat()
+    run(ex, frames(CLEAN[:4], trunk_deg=65))
+    assert ex._checks["lean"].active
+    ex.reset()
+    assert not any(d.active for d in ex._checks.values())
+    assert ex._foot_base.value is None and ex._facing == 0
+
+
+def test_no_feedback_when_standing_still_with_bad_posture():
+    # nothing to judge until the person starts squatting
+    results = run(Squat(), frames([(0, 170), (2, 170)], trunk_deg=70))
+    assert all(r.feedback == [] for r in results)
+
+
+def test_works_on_either_facing_direction():
+    # mirror the whole scene left<->right: a left-facing person gets the same verdicts
+    def mirrored(p):
+        pts = {lm: (1000 - p.px(lm)[0], p.px(lm)[1]) for lm in L if p.visibility(lm) > 0}
+        return make_pose(pts, timestamp_ms=p.timestamp_ms)
+
+    poses = [mirrored(p) for p in frames(CLEAN, toe_dx=between(1.0, 2.2, 20, 110))]
+    results = run(Squat(), poses)
+    assert results[-1].reps == 1
+    assert any(MSG_KNEES in r.feedback for r in results)

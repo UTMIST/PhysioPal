@@ -1,4 +1,4 @@
-"""Squat. Owner: <dev name>
+"""Squat. Owner: Kahn Shah
 
 Designed for a LATERAL (side-on) camera view: the person stands sideways to the webcam,
 whole body in frame. The knee angle (hip-knee-ankle, from ``pose.px()``) drives a small
@@ -17,8 +17,8 @@ from enum import StrEnum
 from ..pose import L, Pose
 from .base import Exercise, ExerciseResult
 from .registry import register
-from .squat_filters import TimeEMA
-from .squat_math import angle_deg, view_ratio
+from .squat_filters import Debounce, TimeEMA
+from .squat_math import angle_deg, foot_pitch_deg, knee_advance, trunk_lean_deg, view_ratio
 
 
 @dataclass(frozen=True)
@@ -36,6 +36,13 @@ class SquatConfig:
     lateral_max_ratio: float = 0.45  # shoulder-width/torso-length at or below = side-on
     side_switch_margin: float = 0.15  # visibility lead needed to change the tracked side
     msg_hold_ms: int = 2500  # how long the "squat deeper" cue stays up
+    # form checks (lateral view). Starting values: tune on recorded clips.
+    trunk_max: float = 50.0  # trunk lean from vertical above this = "chest up"
+    knee_adv_max: float = 0.10  # knee ahead of the toe, in shank lengths
+    heel_lift_max: float = 10.0  # foot pitch above its standing baseline, degrees
+    check_on_ms: int = 250  # a fault must persist this long before a message appears
+    heel_on_ms: int = 400  # heel landmarks are noisier, so wait longer
+    check_off_ms: int = 400  # a message clears after the fault has been gone this long
 
 
 class Phase(StrEnum):
@@ -60,9 +67,19 @@ SIDES: dict[str, tuple[L, L, L, L]] = {
     "RIGHT": (L.RIGHT_SHOULDER, L.RIGHT_HIP, L.RIGHT_KNEE, L.RIGHT_ANKLE),
 }
 
+FEET: dict[str, tuple[L, L]] = {  # heel, toe
+    "LEFT": (L.LEFT_HEEL, L.LEFT_FOOT_INDEX),
+    "RIGHT": (L.RIGHT_HEEL, L.RIGHT_FOOT_INDEX),
+}
+
 MSG_NOT_VISIBLE = "Move so your whole side is in view"
 MSG_TURN = "Turn sideways to the camera"
 MSG_DEEPER = "Squat deeper"
+MSG_LEAN = "Chest up"
+MSG_KNEES = "Sit hips back"
+MSG_HEELS = "Keep heels down"
+# form checks in priority order (the overlay only shows the first three messages)
+CHECKS = (("lean", MSG_LEAN), ("knees", MSG_KNEES), ("heels", MSG_HEELS))
 
 
 @register
@@ -87,6 +104,14 @@ class Squat(Exercise):
         self._min = math.inf  # lowest knee angle this rep
         self._ext = math.inf  # running extreme used to detect reversals
         self._depth_msg_until = -1
+        c = self.cfg
+        self._checks = {
+            "lean": Debounce(c.check_on_ms, c.check_off_ms),
+            "knees": Debounce(c.check_on_ms, c.check_off_ms),
+            "heels": Debounce(c.heel_on_ms, c.check_off_ms),
+        }
+        self._facing = 0  # +1 faces image-right, -1 image-left, 0 unknown (latched while standing)
+        self._foot_base = TimeEMA(500.0, c.dropout_ms)  # standing foot pitch (heel-lift baseline)
 
     # ------------------------------------------------------------------ per frame
     def step(self, pose: Pose) -> ExerciseResult:
@@ -110,8 +135,10 @@ class Squat(Exercise):
             return self._result(t, guidance=MSG_NOT_VISIBLE)
 
         self._advance_phase(theta, t)
+        feats = self._form_features(pose, t, shoulder, pts[hip], pts[knee], pts[ankle])
+        self._run_checks(feats, t)
         self._last_ts = t
-        return self._result(t, knee=theta)
+        return self._result(t, knee=theta, feats=feats)
 
     # ------------------------------------------------------------------ gating
     def _select_side(self, pose: Pose) -> None:
@@ -129,6 +156,8 @@ class Squat(Exercise):
         ):
             self.side = best
             self._filters.clear()  # smoothing history belongs to the old leg
+            self._facing = 0
+            self._foot_base.reset()
 
     def _is_side_on(self, pose: Pose, t: int) -> bool:
         """False when the person faces the camera. If we can't tell, assume side-on."""
@@ -151,6 +180,8 @@ class Squat(Exercise):
     def _abort_rep(self) -> None:
         self.phase = Phase.STANDING
         self._min = self._ext = math.inf
+        for deb in self._checks.values():
+            deb.reset()
 
     def _advance_phase(self, theta: float, t: int) -> None:
         cfg = self.cfg
@@ -193,14 +224,56 @@ class Squat(Exercise):
         self.phase = Phase.STANDING
         self._min = self._ext = math.inf
 
+    # ------------------------------------------------------------------ form checks
+    def _form_features(self, pose: Pose, t: int, shoulder: L, hip, knee, ankle) -> dict:
+        """Optional measurements; a key is absent when its landmarks aren't trustworthy."""
+        cfg = self.cfg
+        feats: dict[str, float] = {}
+        if pose.visible((shoulder,), cfg.vis):
+            feats["trunk"] = trunk_lean_deg(hip, self._smooth(pose, shoulder, t))
+
+        heel_lm, toe_lm = FEET[self.side]
+        if pose.visible((heel_lm, toe_lm), cfg.vis):
+            heel, toe = self._smooth(pose, heel_lm, t), self._smooth(pose, toe_lm, t)
+            pitch = foot_pitch_deg(heel, toe)
+            if self.phase is Phase.STANDING:
+                if abs(toe[0] - heel[0]) > 5:  # latch which way the person faces
+                    self._facing = 1 if toe[0] > heel[0] else -1
+                self._foot_base.update([pitch], t)
+            elif self._foot_base.value is not None:
+                feats["heel_lift"] = pitch - float(self._foot_base.value[0])
+            if self._facing:
+                feats["knee_adv"] = knee_advance(knee, toe, ankle, self._facing)
+        return feats
+
+    def _run_checks(self, feats: dict, t: int) -> None:
+        """Faults -> debounced on/off flags. Only judged mid-rep; clears once standing."""
+        cfg = self.cfg
+        faults = {
+            "lean": (feats.get("trunk"), cfg.trunk_max),
+            "knees": (feats.get("knee_adv"), cfg.knee_adv_max),
+            "heels": (feats.get("heel_lift"), cfg.heel_lift_max),
+        }
+        for key, (value, limit) in faults.items():
+            if self.phase is Phase.STANDING:
+                self._checks[key].update(False, t)
+            elif value is not None and not math.isnan(value):
+                self._checks[key].update(value > limit, t)
+            # else: can't measure right now, so hold the current message state
+
     # ------------------------------------------------------------------ output
-    def _result(self, t: int, knee: float | None = None, guidance: str | None = None):
+    def _result(self, t: int, knee: float | None = None, guidance: str | None = None,
+                feats: dict | None = None):
         feedback = [guidance] if guidance else []
-        if not guidance and t < self._depth_msg_until:
-            feedback.append(MSG_DEEPER)
+        if not guidance:
+            feedback += [msg for key, msg in CHECKS if self._checks[key].active]
+            if t < self._depth_msg_until:
+                feedback.append(MSG_DEEPER)
         debug: dict = {"side": self.side or "-"}
         if knee is not None:
             debug["knee"] = knee
+        for key, value in (feats or {}).items():
+            debug[key] = value
         if self.phase is not Phase.STANDING:
             debug["min_knee"] = self._min
         return ExerciseResult(
