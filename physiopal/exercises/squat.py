@@ -27,8 +27,8 @@ class SquatConfig:
 
     vis: float = 0.5  # min landmark visibility to trust a point
     tau_ms: float = 70.0  # landmark smoothing time constant
-    top: float = 160.0  # knee angle at/above which the person is standing again
-    leave: float = 150.0  # dropping below this starts a descent (gap to ``top`` = hysteresis)
+    top: float = 155.0  # knee angle at/above which the person is standing again
+    leave: float = 145.0  # dropping below this starts a descent (gap to ``top`` = hysteresis)
     depth: float = 100.0  # knee angle at/below which the squat is deep enough to count
     delta: float = 8.0  # move this far against the running extreme to call it a reversal
     min_rep_ms: int = 600  # faster than this is noise, not a rep
@@ -36,6 +36,7 @@ class SquatConfig:
     lateral_max_ratio: float = 0.45  # shoulder-width/torso-length at or below = side-on
     side_switch_margin: float = 0.15  # visibility lead needed to change the tracked side
     msg_hold_ms: int = 2500  # how long the "squat deeper" cue stays up
+    arm_ms: int = 300  # must stand steadily in view this long before a rep can start
     # form checks (lateral view). Starting values: tune on recorded clips.
     trunk_max: float = 50.0  # trunk lean from vertical above this = "chest up"
     knee_adv_max: float = 0.10  # knee ahead of the toe, in shank lengths
@@ -74,6 +75,7 @@ FEET: dict[str, tuple[L, L]] = {  # heel, toe
 
 MSG_NOT_VISIBLE = "Move so your whole side is in view"
 MSG_TURN = "Turn sideways to the camera"
+MSG_FRAME = "Step back so your feet are in frame"
 MSG_DEEPER = "Squat deeper"
 MSG_LEAN = "Chest up"
 MSG_KNEES = "Sit hips back"
@@ -104,6 +106,8 @@ class Squat(Exercise):
         self._min = math.inf  # lowest knee angle this rep
         self._ext = math.inf  # running extreme used to detect reversals
         self._depth_msg_until = -1
+        self._armed = False  # True once standing steadily in view; a rep can only start armed
+        self._stand_since: int | None = None
         c = self.cfg
         self._checks = {
             "lean": Debounce(c.check_on_ms, c.check_off_ms),
@@ -125,14 +129,16 @@ class Squat(Exercise):
         self._select_side(pose)
         shoulder, hip, knee, ankle = SIDES[self.side]
         if not pose.visible((hip, knee, ankle), cfg.vis):
-            return self._result(t, guidance=MSG_NOT_VISIBLE)
+            return self._lost(t, MSG_NOT_VISIBLE)
+        if not self._in_frame(pose, (hip, knee, ankle)):
+            return self._lost(t, MSG_FRAME)
         if not self._is_side_on(pose, t):
-            return self._result(t, guidance=MSG_TURN)
+            return self._lost(t, MSG_TURN)
 
         pts = {lm: self._smooth(pose, lm, t) for lm in (hip, knee, ankle)}
         theta = angle_deg(pts[hip], pts[knee], pts[ankle])
         if math.isnan(theta):
-            return self._result(t, guidance=MSG_NOT_VISIBLE)
+            return self._lost(t, MSG_NOT_VISIBLE)
 
         self._advance_phase(theta, t)
         feats = self._form_features(pose, t, shoulder, pts[hip], pts[knee], pts[ankle])
@@ -159,6 +165,20 @@ class Squat(Exercise):
             self._facing = 0
             self._foot_base.reset()
 
+    def _in_frame(self, pose: Pose, lms) -> bool:
+        """Points must be inside the image and really present (not guessed off-screen)."""
+        return all(
+            0.0 <= pose[lm].x <= 1.0 and 0.0 <= pose[lm].y <= 0.99
+            and pose[lm].presence >= self.cfg.vis
+            for lm in lms
+        )
+
+    def _lost(self, t: int, message: str) -> ExerciseResult:
+        """Tracking isn't trustworthy: show guidance and require re-arming before a new rep."""
+        self._armed = False
+        self._stand_since = None
+        return self._result(t, guidance=message)
+
     def _is_side_on(self, pose: Pose, t: int) -> bool:
         """False when the person faces the camera. If we can't tell, assume side-on."""
         needed = (L.LEFT_SHOULDER, L.RIGHT_SHOULDER, L.LEFT_HIP, L.RIGHT_HIP)
@@ -180,12 +200,24 @@ class Squat(Exercise):
     def _abort_rep(self) -> None:
         self.phase = Phase.STANDING
         self._min = self._ext = math.inf
+        self._armed = False
+        self._stand_since = None
         for deb in self._checks.values():
             deb.reset()
 
     def _advance_phase(self, theta: float, t: int) -> None:
         cfg = self.cfg
         if self.phase is Phase.STANDING:
+            if not self._armed:
+                # e.g. just walked into frame or tracking came back mid-movement: wait until
+                # the person has been standing upright for a moment before judging any rep
+                if theta < cfg.leave:  # still squatted / crouched
+                    self._stand_since = None
+                elif self._stand_since is None:
+                    self._stand_since = t
+                elif t - self._stand_since >= cfg.arm_ms:
+                    self._armed = True
+                return
             if theta < cfg.leave:  # between leave and top: wobble zone, ignored
                 self.phase = Phase.DESCENDING
                 self._rep_start = t

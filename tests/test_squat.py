@@ -10,6 +10,7 @@ import pytest
 from physiopal.exercises import build_exercise
 from physiopal.exercises.squat import (
     MSG_DEEPER,
+    MSG_FRAME,
     MSG_HEELS,
     MSG_KNEES,
     MSG_LEAN,
@@ -309,3 +310,29 @@ def test_works_on_either_facing_direction():
     results = run(Squat(), poses)
     assert results[-1].reps == 1
     assert any(MSG_KNEES in r.feedback for r in results)
+
+
+# ---------------------------------------------------------------- arming (found on a real clip)
+def test_crouch_while_getting_into_position_is_not_a_rep():
+    # first frames are already mid-crouch (person walking into frame), then they stand up
+    results = run(Squat(), frames([(0, 80), (0.6, 170), (1.5, 170)]))
+    assert results[-1].reps == 0 and results[-1].state == "standing"
+
+
+def test_squat_right_after_appearing_is_skipped_but_later_reps_count():
+    early = [(0, 170), (0.05, 170), (0.6, 85), (1.1, 85), (2.0, 170)]
+    later = [(t + 2.0 + 0.5, a) for t, a in CLEAN[2:]]
+    ex = Squat()
+    results = run(ex, frames(early + [(2.5, 170)] + later))
+    assert results[-1].reps == 1  # only the squat after settling is counted
+
+
+def test_feet_cut_off_by_frame_edge_gets_guidance_not_counts():
+    pts = {}
+    for side in ("LEFT", "RIGHT"):
+        pts[L[f"{side}_SHOULDER"]] = (500, 300)
+        pts[L[f"{side}_HIP"]] = (500, 550)
+        pts[L[f"{side}_KNEE"]] = (500, 770)
+        pts[L[f"{side}_ANKLE"]] = (500, 999)  # at the very bottom edge
+    r = Squat().update(make_pose(pts))
+    assert r.feedback == [MSG_FRAME] and r.reps == 0

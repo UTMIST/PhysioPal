@@ -21,19 +21,22 @@ drives four phases: standing, descending, bottom, ascending.
 
 | Rule | Value (`SquatConfig`) |
 |---|---|
-| Leave standing when knee angle drops below | 150 deg |
-| Back to standing when knee angle reaches | 160 deg (the 10 deg gap is hysteresis: wobbles at the top do nothing) |
+| Leave standing when knee angle drops below | 145 deg |
+| Back to standing when knee angle reaches | 155 deg (the 10 deg gap is hysteresis: wobbles at the top do nothing) |
+| Armed before a rep can start | standing upright (knee >= 145 deg) in view for 300 ms |
 | Deep enough to count | 100 deg or lower |
 | Reversal margin (jitter rejection) | 8 deg |
 | Minimum rep duration | 600 ms (from `pose.timestamp_ms`) |
 | Gap in good frames that aborts a rep | 1000 ms |
 
-A rep is counted only on return to standing, and only if it reached depth and lasted long enough.
+A rep can only start once the person is "armed": upright and fully in frame (feet inside the image) for 300 ms. This stops setup movement, like walking into frame and crouching near the camera, from being counted. A rep is counted only on return to standing, and only if it reached depth and lasted long enough.
 Losing the person or the leg landmarks freezes the machine; a long gap aborts the rep silently,
 so walking out of frame mid-squat can't add a phantom rep.
 
-Thresholds are **starting values, not validated**. They were set from the geometry (parallel is
-about 90 deg at the knee, standing about 170 deg) and need tuning on recorded clips.
+Thresholds are **starting values**. They were set from the geometry (parallel is about 90 deg at
+the knee) and then adjusted on one real recording: the standing knee angle there sat around
+160 deg rather than 170, so the standing thresholds were lowered to 155/145. They still need
+testing on more people and clips.
 
 ## Errors: considered, implemented, dropped
 
