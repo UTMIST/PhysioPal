@@ -81,8 +81,17 @@ Synthetic tests cover complete/partial raises, either/both arms, timestamp-based
 pairing and smoothing, visibility loss, reset, all six cues and correction, and
 non-square images. Run `ruff check physiopal/ tests/` and `pytest tests/ -v`.
 
-Live webcam testing and recorded-clip replay remain pending; no pose model or
-recorded exercise clip was available during implementation. Before review,
-record correct reps and each implemented error, replay with
-`python -m physiopal.run -e shoulder_abduction --source data/shoulder_abduction_1.mp4 --headless`,
-compare counts with the live overlay, and capture the issue's requested demo.
+Verified live with `python -m physiopal.run -e shoulder_abduction` (default
+`full` model, front-facing webcam). An 18 s recorded session (`--record
+data/shoulder_abduction_1.mp4`, 1280×720 at 30 fps) counted **5 reps** on the
+live overlay. Replaying it with
+`python -m physiopal.run -e shoulder_abduction --source data/shoulder_abduction_1.mp4 --headless`
+gave the same count:
+
+```
+{'frames': 550, 'pose_detected': 550, 'detection_rate': 1.0, 'reps': 5}
+```
+
+The recorded clip is the mirrored, annotated overlay, so left/right are swapped
+on replay; the count is unaffected. Clips are kept locally in `data/`
+(gitignored) and are not committed.
